@@ -59,7 +59,19 @@ import {
   serializeSketchList,
 } from '../constants/theme';
 import { DrawingCanvas, DrawingCanvasHandle } from '../components/DrawingCanvas';
-import { RichFormattingToolbar } from '../components/RichFormattingToolbar';
+import {
+  ActiveFormatsState,
+  EMPTY_ACTIVE_FORMATS,
+  RichFormatCommand,
+  RichFormattingToolbar,
+} from '../components/RichFormattingToolbar';
+import {
+  hasRichHtmlContent,
+  joinRichHtml,
+  plainTextToRichHtml,
+  richHtmlToPlainText,
+  sanitizeRichTextHtml,
+} from '../utils/richText';
 import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
 import {
   dataUrlToBytes,
@@ -126,8 +138,26 @@ interface EditorSnapshot {
 
 const MAX_UNDO_HISTORY = 100;
 
-function makeTextBlock(text = ''): NoteBlock {
-  return { id: crypto.randomUUID(), kind: 'TEXT', text };
+function makeTextBlock(text = '', html?: string): NoteBlock {
+  const cleanHtml =
+    html !== undefined
+      ? sanitizeRichTextHtml(html)
+      : text
+      ? plainTextToRichHtml(text)
+      : '';
+  return cleanHtml
+    ? { id: crypto.randomUUID(), kind: 'TEXT', text, html: cleanHtml }
+    : { id: crypto.randomUUID(), kind: 'TEXT', text };
+}
+
+function getBlockRichHtml(b: Extract<NoteBlock, { kind: 'TEXT' }>): string {
+  return b.html !== undefined
+    ? sanitizeRichTextHtml(b.html)
+    : plainTextToRichHtml(b.text);
+}
+
+function isTextBlockEmpty(b: Extract<NoteBlock, { kind: 'TEXT' }>): boolean {
+  return !b.text.trim() && !hasRichHtmlContent(b.html);
 }
 
 function normalizeBlocks(rawBlocks: NoteBlock[]): NoteBlock[] {
@@ -135,17 +165,25 @@ function normalizeBlocks(rawBlocks: NoteBlock[]): NoteBlock[] {
   for (const b of rawBlocks) {
     const prev = merged[merged.length - 1];
     if (b.kind === 'TEXT' && prev && prev.kind === 'TEXT') {
-      const aText = prev.text;
-      const bText = b.text;
-      if (!aText.trim() && !bText.trim()) {
+      const prevEmpty = isTextBlockEmpty(prev);
+      const nextEmpty = isTextBlockEmpty(b);
+      if (prevEmpty && nextEmpty) {
         continue;
       }
-      const joined = !aText.trim()
-        ? bText
-        : !bText.trim()
-        ? aText
-        : `${aText}\n${bText}`;
-      merged[merged.length - 1] = { ...prev, text: joined };
+      if (prevEmpty) {
+        merged[merged.length - 1] = b;
+        continue;
+      }
+      if (nextEmpty) {
+        continue;
+      }
+      const joinedText = `${prev.text}\n${b.text}`;
+      const joinedHtml = joinRichHtml(getBlockRichHtml(prev), getBlockRichHtml(b));
+      merged[merged.length - 1] = {
+        ...prev,
+        text: joinedText,
+        html: joinedHtml || undefined,
+      };
     } else {
       merged.push(b);
     }
@@ -349,9 +387,12 @@ function areBlocksEqual(a: NoteBlock[], b: NoteBlock[]): boolean {
     const y = b[i];
     if (x.id !== y.id || x.kind !== y.kind) return false;
     switch (x.kind) {
-      case 'TEXT':
-        if (x.text !== (y as typeof x).text) return false;
+      case 'TEXT': {
+        const yt = y as typeof x;
+        if (x.text !== yt.text) return false;
+        if ((x.html || '') !== (yt.html || '')) return false;
         break;
+      }
       case 'ATTACHMENT':
         if (x.attachment.id !== (y as typeof x).attachment.id) return false;
         break;
@@ -464,97 +505,473 @@ function areSnapshotsEqual(a: EditorSnapshot, b: EditorSnapshot): boolean {
   return areBlocksEqual(a.blocks, b.blocks);
 }
 
-interface AutoGrowTextareaProps {
-  value: string;
+interface RichTextEditorHandle {
+  focus: (toEnd?: boolean) => void;
+  execCommand: (command: RichFormatCommand) => void;
+  splitAtCursor: () => {
+    beforeText: string;
+    beforeHtml: string;
+    afterText: string;
+    afterHtml: string;
+  };
+  getSelectedText: () => string;
+  getActiveFormats: () => ActiveFormatsState;
+  el: HTMLDivElement | null;
+}
+
+interface RichTextBlockEditorProps {
+  text: string;
+  html?: string;
   placeholder: string;
   fontFamily: string;
   fontSizePx: number;
   spellCheck: boolean;
-  onChange: (value: string, selectionStart: number, selectionEnd: number) => void;
-  onSelectionTrack: (selectionStart: number, selectionEnd: number) => void;
-  onFocusTrack: (el: HTMLTextAreaElement) => void;
-  registerEl: (el: HTMLTextAreaElement | null) => void;
+  onChange: (nextText: string, nextHtml: string) => void;
+  onFocusTrack: (formats: ActiveFormatsState) => void;
+  onActiveFormatsChange: (formats: ActiveFormatsState) => void;
+  registerHandle: (handle: RichTextEditorHandle | null) => void;
 }
 
-function AutoGrowTextarea({
-  value,
+function RichTextBlockEditor({
+  text,
+  html,
   placeholder,
   fontFamily,
   fontSizePx,
   spellCheck,
   onChange,
-  onSelectionTrack,
   onFocusTrack,
-  registerEl,
-}: AutoGrowTextareaProps) {
-  const localRef = useRef<HTMLTextAreaElement | null>(null);
+  onActiveFormatsChange,
+  registerHandle,
+}: RichTextBlockEditorProps) {
+  const localRef = useRef<HTMLDivElement | null>(null);
+  const lastCommittedHtmlRef = useRef<string>('');
+  const savedRangeRef = useRef<Range | null>(null);
+  const isComposingRef = useRef<boolean>(false);
 
-  const syncHeight = useCallback(() => {
-    const el = localRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
-  }, []);
+  const desiredHtml = useMemo(
+    () =>
+      sanitizeRichTextHtml(
+        html !== undefined ? html : plainTextToRichHtml(text)
+      ),
+    [html, text]
+  );
 
   useLayoutEffect(() => {
-    syncHeight();
-  }, [value, fontFamily, fontSizePx, syncHeight]);
+    const el = localRef.current;
+    if (!el) return;
+    if (desiredHtml !== lastCommittedHtmlRef.current) {
+      el.innerHTML = desiredHtml;
+      lastCommittedHtmlRef.current = desiredHtml;
+      savedRangeRef.current = null;
+    }
+  }, [desiredHtml]);
+
+  const saveSelection = useCallback((): Range | null => {
+    const el = localRef.current;
+    if (!el) return null;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return savedRangeRef.current;
+    const range = sel.getRangeAt(0);
+    if (el.contains(range.commonAncestorContainer)) {
+      const cloned = range.cloneRange();
+      savedRangeRef.current = cloned;
+      return cloned;
+    }
+    return savedRangeRef.current;
+  }, []);
+
+  const restoreSelection = useCallback((toEndIfMissing = true) => {
+    const el = localRef.current;
+    if (!el) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+
+    if (sel.rangeCount > 0) {
+      const curRange = sel.getRangeAt(0);
+      if (el.contains(curRange.commonAncestorContainer)) {
+        savedRangeRef.current = curRange.cloneRange();
+        if (document.activeElement !== el) {
+          el.focus({ preventScroll: true });
+        }
+        return;
+      }
+    }
+
+    el.focus({ preventScroll: true });
+    if (
+      savedRangeRef.current &&
+      el.contains(savedRangeRef.current.startContainer) &&
+      el.contains(savedRangeRef.current.endContainer)
+    ) {
+      sel.removeAllRanges();
+      sel.addRange(savedRangeRef.current);
+      return;
+    }
+
+    if (toEndIfMissing) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedRangeRef.current = range.cloneRange();
+    }
+  }, []);
+
+  const computeActiveFormats = useCallback((): ActiveFormatsState => {
+    const el = localRef.current;
+    if (!el) return EMPTY_ACTIVE_FORMATS;
+    const sel = window.getSelection();
+    const activeNode =
+      sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)
+        ? sel.anchorNode
+        : savedRangeRef.current &&
+          el.contains(savedRangeRef.current.startContainer)
+        ? savedRangeRef.current.startContainer
+        : null;
+
+    if (!activeNode) return EMPTY_ACTIVE_FORMATS;
+
+    const hasAncestorTag = (tagNames: string[]): boolean => {
+      let cur: Node | null = activeNode;
+      while (cur && cur !== el) {
+        if (cur.nodeType === Node.ELEMENT_NODE) {
+          const t = (cur as HTMLElement).tagName.toUpperCase();
+          if (tagNames.includes(t)) return true;
+        }
+        cur = cur.parentNode;
+      }
+      return false;
+    };
+
+    let bold = false;
+    let italic = false;
+    let underline = false;
+    let bulletList = false;
+    let numberedList = false;
+
+    try {
+      if (document.activeElement === el || el.contains(document.activeElement)) {
+        bold = document.queryCommandState('bold');
+        italic = document.queryCommandState('italic');
+        underline = document.queryCommandState('underline');
+        bulletList = document.queryCommandState('insertUnorderedList');
+        numberedList = document.queryCommandState('insertOrderedList');
+      }
+    } catch {
+      // Ignore queryCommandState errors
+    }
+
+    return {
+      bold: bold || hasAncestorTag(['B', 'STRONG']),
+      italic: italic || hasAncestorTag(['I', 'EM']),
+      underline: underline || hasAncestorTag(['U']),
+      bulletList: bulletList || hasAncestorTag(['UL']),
+      numberedList: numberedList || hasAncestorTag(['OL']),
+      h1: hasAncestorTag(['H1']),
+      h2: hasAncestorTag(['H2', 'H3']),
+      quote: hasAncestorTag(['BLOCKQUOTE']),
+    };
+  }, []);
+
+  const commitDomState = useCallback(() => {
+    const el = localRef.current;
+    if (!el) return;
+    const cleanHtml = sanitizeRichTextHtml(el.innerHTML);
+    const nextText = richHtmlToPlainText(cleanHtml);
+    lastCommittedHtmlRef.current = cleanHtml;
+    onChange(nextText, cleanHtml);
+    onActiveFormatsChange(computeActiveFormats());
+  }, [computeActiveFormats, onActiveFormatsChange, onChange]);
+
+  const syncSelectionState = useCallback(() => {
+    const el = localRef.current;
+    if (!el) return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) {
+      saveSelection();
+      onActiveFormatsChange(computeActiveFormats());
+    }
+  }, [computeActiveFormats, onActiveFormatsChange, saveSelection]);
 
   useEffect(() => {
-    window.addEventListener('resize', syncHeight);
-    return () => window.removeEventListener('resize', syncHeight);
-  }, [syncHeight]);
+    const onSelectionChange = () => {
+      syncSelectionState();
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  }, [syncSelectionState]);
+
+  const handleRef = useMemo<RichTextEditorHandle>(
+    () => ({
+      get el() {
+        return localRef.current;
+      },
+      focus: (toEnd = false) => {
+        const el = localRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        if (toEnd) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          savedRangeRef.current = range.cloneRange();
+        } else {
+          restoreSelection(true);
+        }
+        onFocusTrack(computeActiveFormats());
+      },
+      getActiveFormats: () => computeActiveFormats(),
+      getSelectedText: () => {
+        const el = localRef.current;
+        if (!el) return '';
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+          return sel.getRangeAt(0).toString();
+        }
+        if (
+          savedRangeRef.current &&
+          el.contains(savedRangeRef.current.startContainer) &&
+          el.contains(savedRangeRef.current.endContainer)
+        ) {
+          return savedRangeRef.current.toString();
+        }
+        return '';
+      },
+      splitAtCursor: () => {
+        const el = localRef.current;
+        if (!el) {
+          const rawHtml = lastCommittedHtmlRef.current;
+          return {
+            beforeText: richHtmlToPlainText(rawHtml),
+            beforeHtml: rawHtml,
+            afterText: '',
+            afterHtml: '',
+          };
+        }
+        restoreSelection(true);
+        const sel = window.getSelection();
+        const range =
+          sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer)
+            ? sel.getRangeAt(0).cloneRange()
+            : savedRangeRef.current &&
+              el.contains(savedRangeRef.current.startContainer) &&
+              el.contains(savedRangeRef.current.endContainer)
+            ? savedRangeRef.current.cloneRange()
+            : null;
+
+        if (!range) {
+          const rawHtml = sanitizeRichTextHtml(el.innerHTML);
+          return {
+            beforeText: richHtmlToPlainText(rawHtml),
+            beforeHtml: rawHtml,
+            afterText: '',
+            afterHtml: '',
+          };
+        }
+
+        const beforeRange = document.createRange();
+        beforeRange.selectNodeContents(el);
+        beforeRange.setEnd(range.startContainer, range.startOffset);
+
+        const afterRange = document.createRange();
+        afterRange.selectNodeContents(el);
+        afterRange.setStart(range.endContainer, range.endOffset);
+
+        const tmpBefore = document.createElement('div');
+        tmpBefore.appendChild(beforeRange.cloneContents());
+        const beforeHtml = sanitizeRichTextHtml(tmpBefore.innerHTML);
+        const beforeText = richHtmlToPlainText(beforeHtml);
+
+        const tmpAfter = document.createElement('div');
+        tmpAfter.appendChild(afterRange.cloneContents());
+        const afterHtml = sanitizeRichTextHtml(tmpAfter.innerHTML);
+        const afterText = richHtmlToPlainText(afterHtml);
+
+        return { beforeText, beforeHtml, afterText, afterHtml };
+      },
+      execCommand: (command: RichFormatCommand) => {
+        const el = localRef.current;
+        if (!el) return;
+        restoreSelection(true);
+
+        try {
+          document.execCommand('defaultParagraphSeparator', false, 'div');
+        } catch {
+          // Ignore unsupported browser setting
+        }
+
+        const active = computeActiveFormats();
+
+        switch (command) {
+          case 'bold':
+            document.execCommand('bold', false);
+            break;
+          case 'italic':
+            document.execCommand('italic', false);
+            break;
+          case 'underline':
+            document.execCommand('underline', false);
+            break;
+          case 'bulletList':
+            document.execCommand('insertUnorderedList', false);
+            break;
+          case 'numberedList':
+            document.execCommand('insertOrderedList', false);
+            break;
+          case 'h1':
+            document.execCommand('formatBlock', false, active.h1 ? 'div' : 'H1');
+            break;
+          case 'h2':
+            document.execCommand('formatBlock', false, active.h2 ? 'div' : 'H2');
+            break;
+          case 'quote':
+            document.execCommand(
+              'formatBlock',
+              false,
+              active.quote ? 'div' : 'BLOCKQUOTE'
+            );
+            break;
+          case 'timestamp': {
+            const stamp = new Date().toLocaleString([], {
+              dateStyle: 'short',
+              timeStyle: 'short',
+            });
+            const inserted = document.execCommand('insertText', false, stamp);
+            if (!inserted) {
+              const sel = window.getSelection();
+              if (sel && sel.rangeCount > 0) {
+                const r = sel.getRangeAt(0);
+                r.deleteContents();
+                const node = document.createTextNode(stamp);
+                r.insertNode(node);
+                r.setStartAfter(node);
+                r.collapse(true);
+                sel.removeAllRanges();
+                sel.addRange(r);
+              }
+            }
+            break;
+          }
+          case 'hr': {
+            document.execCommand('insertHorizontalRule', false);
+            const lastChild = el.lastElementChild;
+            if (!lastChild || lastChild.tagName.toUpperCase() === 'HR') {
+              const spacer = document.createElement('div');
+              spacer.innerHTML = '<br>';
+              el.appendChild(spacer);
+              const r = document.createRange();
+              r.setStart(spacer, 0);
+              r.collapse(true);
+              const sel = window.getSelection();
+              if (sel) {
+                sel.removeAllRanges();
+                sel.addRange(r);
+              }
+            }
+            break;
+          }
+        }
+
+        saveSelection();
+        commitDomState();
+      },
+    }),
+    [
+      commitDomState,
+      computeActiveFormats,
+      onFocusTrack,
+      restoreSelection,
+      saveSelection,
+    ]
+  );
+
+  useEffect(() => {
+    registerHandle(handleRef);
+    return () => registerHandle(null);
+  }, [handleRef, registerHandle]);
+
+  const isEmpty = !text && !hasRichHtmlContent(html);
 
   return (
-    <textarea
-      ref={(el) => {
-        localRef.current = el;
-        registerEl(el);
-      }}
-      rows={1}
-      value={value}
-      spellCheck={spellCheck}
-      placeholder={placeholder}
-      style={{
-        fontFamily,
-        fontSize: `${fontSizePx}px`,
-        lineHeight: 1.55,
-      }}
-      onFocus={(e) => {
-        onFocusTrack(e.currentTarget);
-        onSelectionTrack(
-          e.currentTarget.selectionStart ?? value.length,
-          e.currentTarget.selectionEnd ?? value.length
-        );
-      }}
-      onClick={(e) => {
-        onFocusTrack(e.currentTarget);
-        onSelectionTrack(
-          e.currentTarget.selectionStart ?? value.length,
-          e.currentTarget.selectionEnd ?? value.length
-        );
-      }}
-      onKeyUp={(e) => {
-        onSelectionTrack(
-          e.currentTarget.selectionStart ?? value.length,
-          e.currentTarget.selectionEnd ?? value.length
-        );
-      }}
-      onSelect={(e) => {
-        onSelectionTrack(
-          e.currentTarget.selectionStart ?? value.length,
-          e.currentTarget.selectionEnd ?? value.length
-        );
-      }}
-      onChange={(e) => {
-        onChange(
-          e.target.value,
-          e.currentTarget.selectionStart ?? e.target.value.length,
-          e.currentTarget.selectionEnd ?? e.target.value.length
-        );
-      }}
-      className="w-full resize-none overflow-hidden bg-transparent py-0.5 placeholder:text-[#4A4458]/40 dark:placeholder:text-[#C8C0DD]/40 focus:outline-none"
-    />
+    <div className="relative">
+      {isEmpty && (
+        <div
+          aria-hidden="true"
+          style={{
+            fontFamily,
+            fontSize: `${fontSizePx}px`,
+            lineHeight: 1.55,
+          }}
+          className="pointer-events-none absolute inset-x-0 top-0 py-0.5 text-[#4A4458]/40 dark:text-[#C8C0DD]/40 select-none"
+        >
+          {placeholder}
+        </div>
+      )}
+      <div
+        ref={localRef}
+        contentEditable
+        suppressContentEditableWarning
+        role="textbox"
+        aria-multiline="true"
+        aria-label={placeholder}
+        spellCheck={spellCheck}
+        style={{
+          fontFamily,
+          fontSize: `${fontSizePx}px`,
+          lineHeight: 1.55,
+        }}
+        onFocus={() => {
+          saveSelection();
+          onFocusTrack(computeActiveFormats());
+        }}
+        onMouseUp={() => syncSelectionState()}
+        onTouchEnd={() => syncSelectionState()}
+        onKeyUp={() => syncSelectionState()}
+        onBlur={() => {
+          saveSelection();
+        }}
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          isComposingRef.current = false;
+          saveSelection();
+          commitDomState();
+        }}
+        onInput={() => {
+          if (isComposingRef.current) return;
+          saveSelection();
+          commitDomState();
+        }}
+        onPaste={(e) => {
+          e.preventDefault();
+          const htmlData = e.clipboardData.getData('text/html');
+          const textData = e.clipboardData.getData('text/plain');
+          if (htmlData) {
+            const clean = sanitizeRichTextHtml(htmlData);
+            if (clean) {
+              document.execCommand('insertHTML', false, clean);
+            } else if (textData) {
+              document.execCommand('insertText', false, textData);
+            }
+          } else if (textData) {
+            document.execCommand('insertText', false, textData);
+          }
+          saveSelection();
+          commitDomState();
+        }}
+        className="inkpad-rich-editor min-h-[1.75em] w-full py-0.5 break-words focus:outline-none"
+      />
+    </div>
   );
 }
 
@@ -903,10 +1320,11 @@ export function NoteEditorScreen({
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
 
-  const textAreaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+  const richEditorRefs = useRef<Map<string, RichTextEditorHandle>>(new Map());
   const activeTextBlockIdRef = useRef<string | null>(null);
-  const activeSelectionRef = useRef<{ blockId: string; start: number; end: number } | null>(
-    null
+  const pendingFocusBlockIdRef = useRef<string | null>(null);
+  const [activeFormats, setActiveFormats] = useState<ActiveFormatsState>(
+    EMPTY_ACTIVE_FORMATS
   );
 
   const draftRef = useRef<EditorSnapshot>(draft);
@@ -1106,7 +1524,7 @@ export function NoteEditorScreen({
         }
         pendingBurstBaseRef.current = null;
         activeTextBlockIdRef.current = null;
-        activeSelectionRef.current = null;
+        setActiveFormats(EMPTY_ACTIVE_FORMATS);
         const lockedPlaceholder = createEmptySnapshot(
           settings.editorFontFamily,
           settings.editorFontSizeSp
@@ -1139,7 +1557,7 @@ export function NoteEditorScreen({
       const hydratedBlocks = hydrateBlocksFromNote(existingNote);
       const firstTextBlock = hydratedBlocks.find((b) => b.kind === 'TEXT');
       activeTextBlockIdRef.current = firstTextBlock?.id ?? null;
-      activeSelectionRef.current = null;
+      setActiveFormats(EMPTY_ACTIVE_FORMATS);
 
       const initialSnapshot: EditorSnapshot = {
         title: existingNote.title,
@@ -1205,7 +1623,7 @@ export function NoteEditorScreen({
       initialSnapshot.notebookName = nb ? nb.name : 'Uncategorized';
 
       activeTextBlockIdRef.current = initialSnapshot.blocks[0]?.id ?? null;
-      activeSelectionRef.current = null;
+      setActiveFormats(EMPTY_ACTIVE_FORMATS);
 
       if (textCommitTimerRef.current !== null) {
         window.clearTimeout(textCommitTimerRef.current);
@@ -1281,7 +1699,7 @@ export function NoteEditorScreen({
     const cur = draftRef.current;
 
     const cleanBlocks = cur.blocks.filter(
-      (b) => b.kind !== 'TEXT' || b.text.trim().length > 0
+      (b) => b.kind !== 'TEXT' || !isTextBlockEmpty(b)
     );
 
     const textParts: string[] = [];
@@ -1393,7 +1811,7 @@ export function NoteEditorScreen({
       const targetId = currentNoteIdRef.current;
       const hasContent =
         Boolean(cur.title.trim()) ||
-        cur.blocks.some((b) => b.kind !== 'TEXT' || b.text.trim().length > 0);
+        cur.blocks.some((b) => b.kind !== 'TEXT' || !isTextBlockEmpty(b));
       const conflictNote =
         conflictBackup !== undefined ? conflictBackup : remoteConflictRef.current;
       if (!hasContent && targetId === 0) {
@@ -1599,7 +2017,7 @@ export function NoteEditorScreen({
         wipedSnapshot.isPrivate = true;
         pendingBurstBaseRef.current = null;
         activeTextBlockIdRef.current = null;
-        activeSelectionRef.current = null;
+        setActiveFormats(EMPTY_ACTIVE_FORMATS);
         historyRef.current = {
           past: [],
           present: cloneSnapshot(wipedSnapshot),
@@ -1731,24 +2149,36 @@ export function NoteEditorScreen({
     (newBlocks: NoteBlock[]) => {
       if (newBlocks.length === 0) return;
 
+      const curList = draftRef.current.blocks;
+      const activeId = activeTextBlockIdRef.current;
+      let targetIdx = activeId
+        ? curList.findIndex((b) => b.id === activeId && b.kind === 'TEXT')
+        : -1;
+      if (targetIdx === -1) {
+        for (let i = curList.length - 1; i >= 0; i--) {
+          if (curList[i].kind === 'TEXT') {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+
+      const targetBlock = targetIdx >= 0 ? curList[targetIdx] : undefined;
+      const editorHandle =
+        targetBlock && targetBlock.kind === 'TEXT'
+          ? richEditorRefs.current.get(targetBlock.id)
+          : undefined;
+      const splitResult = editorHandle ? editorHandle.splitAtCursor() : null;
+
       let nextTrailingTextId: string | null = null;
 
       applyDraftChange((prev) => {
         const list = prev.blocks;
-        const activeId = activeTextBlockIdRef.current;
-        let targetIdx = activeId
-          ? list.findIndex((b) => b.id === activeId && b.kind === 'TEXT')
+        const idx = targetBlock
+          ? list.findIndex((b) => b.id === targetBlock.id && b.kind === 'TEXT')
           : -1;
-        if (targetIdx === -1) {
-          for (let i = list.length - 1; i >= 0; i--) {
-            if (list[i].kind === 'TEXT') {
-              targetIdx = i;
-              break;
-            }
-          }
-        }
 
-        if (targetIdx === -1) {
+        if (idx === -1) {
           const trailing = makeTextBlock('');
           nextTrailingTextId = trailing.id;
           return {
@@ -1757,31 +2187,34 @@ export function NoteEditorScreen({
           };
         }
 
-        const target = list[targetIdx];
+        const target = list[idx];
         if (target.kind !== 'TEXT') return prev;
 
-        const sel = activeSelectionRef.current;
-        const rawPos =
-          sel && sel.blockId === target.id ? sel.start : target.text.length;
-        const clampedPos = Math.max(0, Math.min(target.text.length, rawPos));
-
-        const beforeRaw = target.text.slice(0, clampedPos);
-        const afterRaw = target.text.slice(clampedPos);
-        const before = beforeRaw.replace(/\n+$/, '');
-        const after = afterRaw.replace(/^\n+/, '');
+        const beforeText = splitResult
+          ? splitResult.beforeText
+          : target.text;
+        const beforeHtml = splitResult
+          ? splitResult.beforeHtml
+          : getBlockRichHtml(target);
+        const afterText = splitResult ? splitResult.afterText : '';
+        const afterHtml = splitResult ? splitResult.afterHtml : '';
 
         const replacement: NoteBlock[] = [];
-        if (before.length > 0) {
-          replacement.push({ ...target, text: before });
+        if (beforeText.trim().length > 0 || hasRichHtmlContent(beforeHtml)) {
+          replacement.push({
+            ...target,
+            text: beforeText,
+            html: beforeHtml || undefined,
+          });
         }
         replacement.push(...newBlocks);
 
-        if (after.length > 0) {
-          const afterBlock = makeTextBlock(after);
+        if (afterText.trim().length > 0 || hasRichHtmlContent(afterHtml)) {
+          const afterBlock = makeTextBlock(afterText, afterHtml);
           nextTrailingTextId = afterBlock.id;
           replacement.push(afterBlock);
         } else {
-          const nextBlock = list[targetIdx + 1];
+          const nextBlock = list[idx + 1];
           if (nextBlock && nextBlock.kind === 'TEXT') {
             nextTrailingTextId = nextBlock.id;
           } else {
@@ -1792,9 +2225,9 @@ export function NoteEditorScreen({
         }
 
         const nextList = [
-          ...list.slice(0, targetIdx),
+          ...list.slice(0, idx),
           ...replacement,
-          ...list.slice(targetIdx + 1),
+          ...list.slice(idx + 1),
         ];
 
         return {
@@ -1805,12 +2238,8 @@ export function NoteEditorScreen({
 
       if (nextTrailingTextId) {
         activeTextBlockIdRef.current = nextTrailingTextId;
-        activeSelectionRef.current = {
-          blockId: nextTrailingTextId,
-          start: 0,
-          end: 0,
-        };
       }
+      setActiveFormats(EMPTY_ACTIVE_FORMATS);
     },
     [applyDraftChange]
   );
@@ -1904,70 +2333,28 @@ export function NoteEditorScreen({
     [applyDraftChange]
   );
 
-  const handleFormatAction = (snippet: string, wrapPair?: [string, string]) => {
+  const getTargetTextBlockId = useCallback((): string | null => {
     const curBlocks = draftRef.current.blocks;
     const activeId = activeTextBlockIdRef.current;
-    let targetBlock = curBlocks.find((b) => b.id === activeId && b.kind === 'TEXT');
-    if (!targetBlock) {
-      for (let i = curBlocks.length - 1; i >= 0; i--) {
-        if (curBlocks[i].kind === 'TEXT') {
-          targetBlock = curBlocks[i];
-          break;
-        }
-      }
-    }
-    if (!targetBlock || targetBlock.kind !== 'TEXT') return;
-
-    const el = textAreaRefs.current.get(targetBlock.id) ?? null;
-    const curText = targetBlock.text;
-    const sel = activeSelectionRef.current;
-    const start = el
-      ? (el.selectionStart ?? curText.length)
-      : sel && sel.blockId === targetBlock.id
-      ? sel.start
-      : curText.length;
-    const end = el
-      ? (el.selectionEnd ?? curText.length)
-      : sel && sel.blockId === targetBlock.id
-      ? sel.end
-      : curText.length;
-    const selected = curText.slice(start, end);
-
-    let nextText: string;
-    let nextCursor: number;
-    if (wrapPair && selected.length > 0) {
-      nextText =
-        curText.slice(0, start) +
-        wrapPair[0] +
-        selected +
-        wrapPair[1] +
-        curText.slice(end);
-      nextCursor = end + wrapPair[0].length + wrapPair[1].length;
-    } else {
-      nextText = curText.slice(0, start) + snippet + curText.slice(end);
-      nextCursor = start + snippet.length;
-    }
-
-    const blockId = targetBlock.id;
-    applyDraftChange(
-      (prev) => ({
-        ...prev,
-        blocks: prev.blocks.map((b) =>
-          b.id === blockId && b.kind === 'TEXT' ? { ...b, text: nextText } : b
-        ),
-      }),
-      'immediate'
+    const foundActive = curBlocks.find(
+      (b) => b.id === activeId && b.kind === 'TEXT'
     );
-    activeTextBlockIdRef.current = blockId;
-    activeSelectionRef.current = { blockId, start: nextCursor, end: nextCursor };
-
-    requestAnimationFrame(() => {
-      const targetEl = textAreaRefs.current.get(blockId);
-      if (targetEl) {
-        targetEl.focus();
-        targetEl.setSelectionRange(nextCursor, nextCursor);
+    if (foundActive) return foundActive.id;
+    for (let i = curBlocks.length - 1; i >= 0; i--) {
+      if (curBlocks[i].kind === 'TEXT') {
+        return curBlocks[i].id;
       }
-    });
+    }
+    return null;
+  }, []);
+
+  const handleFormatAction = (command: RichFormatCommand) => {
+    const targetBlockId = getTargetTextBlockId();
+    if (!targetBlockId) return;
+    activeTextBlockIdRef.current = targetBlockId;
+    const handle = richEditorRefs.current.get(targetBlockId);
+    if (!handle) return;
+    handle.execCommand(command);
   };
 
   const handleFilesSelected = async (
@@ -2035,14 +2422,20 @@ export function NoteEditorScreen({
   };
 
   const handleAddChecklist = () => {
+    const targetId = getTargetTextBlockId();
+    const selectedText = targetId
+      ? (richEditorRefs.current.get(targetId)?.getSelectedText() || '').trim()
+      : '';
+    const firstItemId = crypto.randomUUID();
+    pendingFocusBlockIdRef.current = firstItemId;
     insertBlocksAtCursor([
       {
         id: crypto.randomUUID(),
         kind: 'CHECKLIST',
         items: [
           {
-            id: crypto.randomUUID(),
-            text: '',
+            id: firstItemId,
+            text: selectedText,
             isChecked: false,
             indentLevel: 0,
           },
@@ -2052,12 +2445,18 @@ export function NoteEditorScreen({
   };
 
   const handleAddCodeBlock = () => {
+    const targetId = getTargetTextBlockId();
+    const selectedText = targetId
+      ? (richEditorRefs.current.get(targetId)?.getSelectedText() || '')
+      : '';
+    const blockId = crypto.randomUUID();
+    pendingFocusBlockIdRef.current = blockId;
     insertBlocksAtCursor([
       {
-        id: crypto.randomUUID(),
+        id: blockId,
         kind: 'CODE',
         language: 'javascript',
-        code: '',
+        code: selectedText,
       },
     ]);
     emitToast('Code block added');
@@ -2302,12 +2701,8 @@ export function NoteEditorScreen({
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
       if (b.kind === 'TEXT') {
-        const el = textAreaRefs.current.get(b.id);
-        if (el) {
-          el.focus();
-          const len = el.value.length;
-          el.setSelectionRange(len, len);
-        }
+        activeTextBlockIdRef.current = b.id;
+        richEditorRefs.current.get(b.id)?.focus(true);
         break;
       }
     }
@@ -2717,8 +3112,9 @@ export function NoteEditorScreen({
             if (block.kind === 'TEXT') {
               return (
                 <div key={block.id}>
-                  <AutoGrowTextarea
-                    value={block.text}
+                  <RichTextBlockEditor
+                    text={block.text}
+                    html={block.html}
                     placeholder={
                       isOnlyBlock
                         ? 'Start typing your note here...'
@@ -2729,33 +3125,34 @@ export function NoteEditorScreen({
                     fontFamily={getCssFontFamily(noteFont)}
                     fontSizePx={noteFontSize}
                     spellCheck={settings.spellCheckEnabled}
-                    registerEl={(el) => {
-                      if (el) {
-                        textAreaRefs.current.set(block.id, el);
+                    registerHandle={(handle) => {
+                      if (handle) {
+                        richEditorRefs.current.set(block.id, handle);
                       } else {
-                        textAreaRefs.current.delete(block.id);
+                        richEditorRefs.current.delete(block.id);
                       }
                     }}
-                    onFocusTrack={() => {
+                    onFocusTrack={(formats) => {
                       activeTextBlockIdRef.current = block.id;
+                      setActiveFormats(formats);
                     }}
-                    onSelectionTrack={(start, end) => {
-                      activeTextBlockIdRef.current = block.id;
-                      activeSelectionRef.current = { blockId: block.id, start, end };
+                    onActiveFormatsChange={(formats) => {
+                      if (activeTextBlockIdRef.current === block.id) {
+                        setActiveFormats(formats);
+                      }
                     }}
-                    onChange={(nextValue, selStart, selEnd) => {
+                    onChange={(nextText, nextHtml) => {
                       activeTextBlockIdRef.current = block.id;
-                      activeSelectionRef.current = {
-                        blockId: block.id,
-                        start: selStart,
-                        end: selEnd,
-                      };
                       applyDraftChange(
                         (prev) => ({
                           ...prev,
                           blocks: prev.blocks.map((b) =>
                             b.id === block.id && b.kind === 'TEXT'
-                              ? { ...b, text: nextValue }
+                              ? {
+                                  ...b,
+                                  text: nextText,
+                                  html: nextHtml || undefined,
+                                }
                               : b
                           ),
                         }),
@@ -2893,8 +3290,40 @@ export function NoteEditorScreen({
                         className="h-4 w-4 rounded accent-[#673AB7]"
                       />
                       <input
+                        ref={(el) => {
+                          if (el && pendingFocusBlockIdRef.current === item.id) {
+                            pendingFocusBlockIdRef.current = null;
+                            requestAnimationFrame(() => el.focus());
+                          }
+                        }}
                         type="text"
                         value={item.text}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const nextItemId = crypto.randomUUID();
+                            pendingFocusBlockIdRef.current = nextItemId;
+                            applyDraftChange(
+                              (prev) => ({
+                                ...prev,
+                                blocks: prev.blocks.map((b) => {
+                                  if (b.id !== block.id || b.kind !== 'CHECKLIST') {
+                                    return b;
+                                  }
+                                  const nextItems = [...b.items];
+                                  nextItems.splice(idx + 1, 0, {
+                                    id: nextItemId,
+                                    text: '',
+                                    isChecked: false,
+                                    indentLevel: item.indentLevel,
+                                  });
+                                  return { ...b, items: nextItems };
+                                }),
+                              }),
+                              'immediate'
+                            );
+                          }
+                        }}
                         onChange={(e) =>
                           applyDraftChange(
                             (prev) => ({
@@ -3146,6 +3575,12 @@ export function NoteEditorScreen({
                     </div>
                   </div>
                   <textarea
+                    ref={(el) => {
+                      if (el && pendingFocusBlockIdRef.current === block.id) {
+                        pendingFocusBlockIdRef.current = null;
+                        requestAnimationFrame(() => el.focus());
+                      }
+                    }}
                     rows={5}
                     value={block.code}
                     onChange={(e) =>
@@ -3294,6 +3729,7 @@ export function NoteEditorScreen({
         editorMode={editorMode}
         currentFont={noteFont}
         currentFontSizeSp={noteFontSize}
+        activeFormats={activeFormats}
         onFormatAction={handleFormatAction}
         onFontChange={(newFont) => {
           applyDraftChange((prev) => ({ ...prev, noteFont: newFont }), 'immediate');

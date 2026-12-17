@@ -49,7 +49,7 @@ export interface CodeBlock {
 }
 
 export type NoteBlock =
-  | { id: string; kind: 'TEXT'; text: string }
+  | { id: string; kind: 'TEXT'; text: string; html?: string }
   | { id: string; kind: 'ATTACHMENT'; attachment: NoteAttachment }
   | { id: string; kind: 'SKETCH'; dataUrl: string; paperStyle?: PaperStyle }
   | { id: string; kind: 'TABLE'; table: TableData }

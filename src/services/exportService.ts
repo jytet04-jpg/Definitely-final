@@ -13,6 +13,7 @@ import {
   Tag,
 } from '../types/models';
 import { parseSketchList } from '../constants/theme';
+import { richHtmlToMarkdown, sanitizeRichTextHtml } from '../utils/richText';
 import {
   bytesToBase64,
   EncryptedExportEnvelope,
@@ -458,7 +459,13 @@ function buildMarkdownNote(
   blocks.forEach((block) => {
     switch (block.kind) {
       case 'TEXT':
-        if (block.text.trim()) {
+        if (block.html && block.html.trim()) {
+          const mdText = richHtmlToMarkdown(block.html);
+          if (mdText) {
+            lines.push(mdText);
+            lines.push('');
+          }
+        } else if (block.text.trim()) {
           lines.push(block.text);
           lines.push('');
         }
@@ -563,6 +570,12 @@ function renderHtmlNoteCard(note: Note, includeMetadata: boolean): string {
     .map((block) => {
       switch (block.kind) {
         case 'TEXT':
+          if (block.html && block.html.trim()) {
+            const cleanHtml = sanitizeRichTextHtml(block.html);
+            return cleanHtml
+              ? `<div class="inkpad-rich" style="line-height:1.6;color:#2c2542;margin:10px 0;">${cleanHtml}</div>`
+              : '';
+          }
           return block.text.trim()
             ? `<pre style="white-space:pre-wrap;font-family:inherit;line-height:1.6;color:#2c2542;margin:10px 0;">${escapeHtml(
                 block.text
@@ -703,6 +716,14 @@ function buildHtmlPrefix(noteCount: number, includeHeader: boolean): string {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>InkPad Export</title>
+<style>
+  .inkpad-rich h1 { font-size: 1.55em; font-weight: 700; margin: 0.45em 0 0.25em; }
+  .inkpad-rich h2 { font-size: 1.28em; font-weight: 700; margin: 0.35em 0 0.2em; }
+  .inkpad-rich ul { list-style-type: disc; padding-left: 1.5rem; margin: 0.35em 0; }
+  .inkpad-rich ol { list-style-type: decimal; padding-left: 1.5rem; margin: 0.35em 0; }
+  .inkpad-rich blockquote { border-left: 3px solid #7c4dff; padding: 6px 12px; margin: 8px 0; background: #f3eef9; border-radius: 0 8px 8px 0; font-style: italic; }
+  .inkpad-rich hr { border: 0; border-top: 2px solid #d1c4e9; margin: 12px 0; }
+</style>
 </head>
 <body style="background:#f8f6fc;color:#1c1833;font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:40px auto;padding:0 20px;">
 ${

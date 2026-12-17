@@ -89,6 +89,7 @@ export function getCssFontFamily(fontName?: string | null): string {
     case 'zilla slab':
       return "'Zilla Slab', 'Source Serif 4', serif";
     case 'roboto':
+      return "'Roboto', 'DM Sans', system-ui, -apple-system, sans-serif";
     case 'sans-serif':
     default:
       return "'DM Sans', system-ui, -apple-system, sans-serif";
